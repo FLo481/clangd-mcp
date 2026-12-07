@@ -61,8 +61,13 @@ func TestServeCallAndStop(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 
-	if _, err := client.Call(ctx, "fail", nil); err == nil || !strings.Contains(err.Error(), "boom") {
+	_, err = client.Call(ctx, "fail", nil)
+	if err == nil || !strings.Contains(err.Error(), "boom") {
 		t.Fatalf("expected boom error, got %v", err)
+	}
+	var toolErr *ToolError
+	if !errors.As(err, &toolErr) {
+		t.Fatalf("expected *ToolError, got %T", err)
 	}
 
 	// Second daemon on same live socket must fail cleanly.

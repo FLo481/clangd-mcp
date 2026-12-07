@@ -14,6 +14,9 @@ import (
 	"sync/atomic"
 )
 
+// ErrClosed is returned when the connection to the language server has closed.
+var ErrClosed = errors.New("language server connection closed")
+
 // ResponseError is a JSON-RPC error returned by the language server.
 type ResponseError struct {
 	Code    int    `json:"code"`
@@ -83,7 +86,7 @@ func (c *conn) run() {
 			c.deliver(msg)
 		}
 	}
-	c.shutdown(fmt.Errorf("language server connection closed: %w", err))
+	c.shutdown(fmt.Errorf("%w: %v", ErrClosed, err))
 }
 
 func (c *conn) deliver(msg *message) {
@@ -113,6 +116,15 @@ func (c *conn) shutdown(err error) {
 		delete(c.pending, id)
 	}
 	close(c.done)
+}
+
+func (c *conn) closedError() error {
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
+	if c.closeErr != nil {
+		return c.closeErr
+	}
+	return ErrClosed
 }
 
 // call sends a request and decodes the result into result (if non-nil).

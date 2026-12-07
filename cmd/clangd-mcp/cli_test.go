@@ -62,6 +62,13 @@ func TestParseToolCall(t *testing.T) {
 			wantPay:  tools.Target{File: "SAPup/SAPupphexe.c", Line: 42, Symbol: "doExec"},
 		},
 		{
+			name:     "get_type_definition by position",
+			cmd:      "get_type_definition",
+			args:     []string{"-file", "src/foo.cpp", "-line", "10", "-symbol", "val"},
+			wantTool: "get_type_definition",
+			wantPay:  tools.Target{File: "src/foo.cpp", Line: 10, Symbol: "val"},
+		},
+		{
 			name:     "find_references with flags",
 			cmd:      "find_references",
 			args:     []string{"-symbol", "ul_reallocR", "-include-declaration", "-limit", "50"},
@@ -74,6 +81,37 @@ func TestParseToolCall(t *testing.T) {
 			args:     []string{"SAPup/SAPupphexe.c"},
 			wantTool: "list_file_symbols",
 			wantPay:  tools.FileIn{File: "SAPup/SAPupphexe.c"},
+		},
+		{
+			name:     "switch_header_source positional",
+			cmd:      "switch_header_source",
+			args:     []string{"src/foo.cpp"},
+			wantTool: "switch_header_source",
+			wantPay:  tools.FileIn{File: "src/foo.cpp"},
+		},
+		{
+			name:    "switch_header_source missing file",
+			cmd:     "switch_header_source",
+			wantErr: true,
+		},
+		{
+			name:     "get_diagnostics with flags",
+			cmd:      "get_diagnostics",
+			args:     []string{"-file", "src/foo.cpp", "-severity", "error", "-refresh"},
+			wantTool: "get_diagnostics",
+			wantPay:  tools.DiagnosticsIn{File: "src/foo.cpp", Severity: "error", Refresh: true},
+		},
+		{
+			name:     "get_diagnostics positional",
+			cmd:      "get_diagnostics",
+			args:     []string{"-severity", "warning", "src/foo.cpp"},
+			wantTool: "get_diagnostics",
+			wantPay:  tools.DiagnosticsIn{File: "src/foo.cpp", Severity: "warning"},
+		},
+		{
+			name:    "get_diagnostics missing file",
+			cmd:     "get_diagnostics",
+			wantErr: true,
 		},
 		{
 			name:    "flags after positional rejected",
@@ -121,5 +159,20 @@ func TestCanonicalizeWorkspace(t *testing.T) {
 	other := canonicalizeWorkspace("/mnt/c/Users/i566688/git/sum", "/mnt/c/Users/I566688/git/summary/a.c")
 	if other != "/mnt/c/Users/i566688/git/sum" {
 		t.Errorf("unexpected rewrite: %q", other)
+	}
+}
+
+func TestEnvBool(t *testing.T) {
+	for _, val := range []string{"1", "true", "TRUE", "yes", "on"} {
+		t.Setenv("CLANGD_MCP_TEST_BOOL", val)
+		if !envBool("CLANGD_MCP_TEST_BOOL") {
+			t.Errorf("envBool(%q) = false, want true", val)
+		}
+	}
+	for _, val := range []string{"", "0", "false", "no", "off"} {
+		t.Setenv("CLANGD_MCP_TEST_BOOL", val)
+		if envBool("CLANGD_MCP_TEST_BOOL") {
+			t.Errorf("envBool(%q) = true, want false", val)
+		}
 	}
 }

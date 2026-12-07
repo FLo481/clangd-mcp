@@ -30,6 +30,7 @@ Commands:
   status                Show clangd version, workspace, CDB, and index progress (alias: clangd_status)
   find_symbol           Search symbols by fuzzy name (-query, -limit)
   get_definition        Find declaration and definition (-symbol / -file -line [-column|-symbol])
+  get_type_definition   Find the definition of a symbol's type (-symbol / -file -line [-column|-symbol])
   find_references       Find all references (-symbol / -file -line ..., -include-declaration, -limit)
   get_callers           Show incoming call tree (-symbol / -file -line ..., -depth)
   get_callees           Show outgoing call tree (-symbol / -file -line ..., -depth)
@@ -37,6 +38,8 @@ Commands:
   get_type_hierarchy    Show base and derived classes (-symbol / -file -line ..., -depth)
   get_hover             Show type, signature, doc comment, or macro expansion (-symbol / -file -line ...)
   list_file_symbols     List symbols in a file (-file)
+  get_diagnostics       Show compiler errors and warnings in a file (-file, -severity, -refresh)
+  switch_header_source  Find the counterpart header or source file (-file)
 `)
 }
 
@@ -170,7 +173,7 @@ func parseToolCall(cmd string, args []string) (tool string, payload any, err err
 		}
 		return "find_symbol", in, nil
 
-	case "get_definition", "find_implementations", "get_hover":
+	case "get_definition", "get_type_definition", "find_implementations", "get_hover":
 		addTargetFlags()
 		if err := fs.Parse(args); err != nil {
 			return "", nil, err
@@ -207,7 +210,7 @@ func parseToolCall(cmd string, args []string) (tool string, payload any, err err
 		in.Target = target
 		return cmd, in, nil
 
-	case "list_file_symbols":
+	case "list_file_symbols", "switch_header_source":
 		var in tools.FileIn
 		fs.StringVar(&in.File, "file", "", "file path (workspace-relative, WSL, or Windows path)")
 		if err := fs.Parse(args); err != nil {
@@ -217,9 +220,25 @@ func parseToolCall(cmd string, args []string) (tool string, payload any, err err
 			return "", nil, err
 		}
 		if strings.TrimSpace(in.File) == "" {
-			return "", nil, errors.New("list_file_symbols requires -file <path>")
+			return "", nil, fmt.Errorf("%s requires -file <path>", cmd)
 		}
-		return "list_file_symbols", in, nil
+		return cmd, in, nil
+
+	case "get_diagnostics":
+		var in tools.DiagnosticsIn
+		fs.StringVar(&in.File, "file", "", "file path (workspace-relative, WSL, or Windows path)")
+		fs.StringVar(&in.Severity, "severity", "", "minimum severity: error, warning, info, or hint")
+		fs.BoolVar(&in.Refresh, "refresh", false, "force clangd to re-parse the file and its headers from disk")
+		if err := fs.Parse(args); err != nil {
+			return "", nil, err
+		}
+		if err := consumeOptionalPositional(cmd, fs.Args(), &in.File); err != nil {
+			return "", nil, err
+		}
+		if strings.TrimSpace(in.File) == "" {
+			return "", nil, errors.New("get_diagnostics requires -file <path>")
+		}
+		return "get_diagnostics", in, nil
 
 	default:
 		return "", nil, fmt.Errorf("unknown command %q (run with 'help' for usage)", cmd)

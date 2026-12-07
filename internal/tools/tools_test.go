@@ -1,6 +1,7 @@
 package tools
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -132,10 +133,88 @@ func TestFindIdentifier(t *testing.T) {
 		{"doExec();", "doExec", 0},
 		{"x = doExecute();", "doExec", -1},
 		{"/* \u00e4 */ doExec();", "doExec", 8},
+		{"// doExec() in comment", "doExec", -1},
+		{"/* doExec */ doExec();", "doExec", 13},
+		{`printf("doExec"); doExec();`, "doExec", 18},
+		{`printf("escaped \"doExec\""); doExec();`, "doExec", 30},
+		{"char c = 'a'; doExec();", "doExec", 14},
+		{"int n = 1'000; doExec();", "doExec", 15},
+		{"char c = u8'a'; doExec();", "doExec", 16},
 	}
 	for _, tt := range tests {
 		if got := findIdentifier(tt.line, tt.name); got != tt.want {
 			t.Errorf("findIdentifier(%q, %q) = %d, want %d", tt.line, tt.name, got, tt.want)
 		}
+	}
+}
+
+func TestParseMinSeverity(t *testing.T) {
+	valid := map[string]lsp.DiagnosticSeverity{
+		"":            lsp.SeverityHint,
+		"all":         lsp.SeverityHint,
+		"hint":        lsp.SeverityHint,
+		"info":        lsp.SeverityInformation,
+		"information": lsp.SeverityInformation,
+		"warning":     lsp.SeverityWarning,
+		"warn":        lsp.SeverityWarning,
+		"error":       lsp.SeverityError,
+		"ERROR":       lsp.SeverityError,
+	}
+	for in, want := range valid {
+		got, err := parseMinSeverity(in)
+		if err != nil {
+			t.Errorf("parseMinSeverity(%q) unexpected error: %v", in, err)
+		}
+		if got != want {
+			t.Errorf("parseMinSeverity(%q) = %v, want %v", in, got, want)
+		}
+	}
+	if _, err := parseMinSeverity("bogus"); err == nil {
+		t.Error("parseMinSeverity(\"bogus\") succeeded, expected error")
+	}
+}
+
+func TestFormatDiagnostics(t *testing.T) {
+	dir := t.TempDir()
+	srcPath := filepath.Join(dir, "foo.cpp")
+	if err := os.WriteFile(srcPath, []byte("int a = 1;\nint b = missing;\nint unused = 0;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if got := formatDiagnostics("foo.cpp", srcPath, nil, lsp.SeverityHint); got != "foo.cpp: no diagnostics\n" {
+		t.Fatalf("empty diagnostics = %q", got)
+	}
+
+	diags := []lsp.Diagnostic{
+		{
+			Range:    lsp.Range{Start: lsp.Position{Line: 2, Character: 4}},
+			Severity: lsp.SeverityWarning,
+			Code:     json.RawMessage(`"-Wunused-variable"`),
+			Message:  "unused variable 'unused'",
+		},
+		{
+			Range:    lsp.Range{Start: lsp.Position{Line: 1, Character: 8}},
+			Severity: lsp.SeverityError,
+			Code:     json.RawMessage(`"undeclared_var_use"`),
+			Message:  "use of undeclared identifier 'missing'",
+		},
+	}
+
+	all := formatDiagnostics("foo.cpp", srcPath, diags, lsp.SeverityHint)
+	if !strings.Contains(all, "foo.cpp: 1 error(s), 1 warning(s)") {
+		t.Fatalf("unexpected summary:\n%s", all)
+	}
+	errIdx := strings.Index(all, "2:9 error [undeclared_var_use]: use of undeclared identifier 'missing'")
+	warnIdx := strings.Index(all, "3:5 warning [-Wunused-variable]: unused variable 'unused'")
+	if errIdx < 0 || warnIdx < 0 || errIdx > warnIdx {
+		t.Fatalf("expected error sorted before warning:\n%s", all)
+	}
+	if !strings.Contains(all, "    2: int b = missing;") {
+		t.Fatalf("expected source snippet:\n%s", all)
+	}
+
+	errOnly := formatDiagnostics("foo.cpp", srcPath, diags, lsp.SeverityError)
+	if !strings.Contains(errOnly, "1 error(s), 1 lower-severity hidden") || strings.Contains(errOnly, "unused variable") {
+		t.Fatalf("unexpected filtered output:\n%s", errOnly)
 	}
 }

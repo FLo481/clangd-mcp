@@ -21,6 +21,14 @@ import (
 	"time"
 )
 
+// ToolError represents an application-level error returned by a tool on a
+// healthy daemon (as opposed to a transport failure reaching the daemon).
+type ToolError struct {
+	Message string
+}
+
+func (e *ToolError) Error() string { return e.Message }
+
 // Caller executes a named tool with JSON-encoded arguments.
 type Caller interface {
 	Call(ctx context.Context, tool string, args json.RawMessage) (string, error)
@@ -221,7 +229,7 @@ func (c *Client) Call(ctx context.Context, tool string, args any) (string, error
 		return "", fmt.Errorf("decoding daemon response (%s): %w", resp.Status, err)
 	}
 	if out.Error != "" {
-		return "", errors.New(out.Error)
+		return "", &ToolError{Message: out.Error}
 	}
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("daemon returned %s", resp.Status)

@@ -32,11 +32,16 @@ func NewService(client *lsp.Client, ws Workspace, cdbDir string) *Service {
 	return &Service{client: client, ws: ws, cdbDir: cdbDir}
 }
 
+// Caller executes a named tool with JSON-encoded arguments.
+type Caller interface {
+	Call(ctx context.Context, tool string, args json.RawMessage) (string, error)
+}
+
 type statusIn struct{}
 
 // FindSymbolIn holds inputs for find_symbol.
 type FindSymbolIn struct {
-	Query string `json:"query" jsonschema:"fuzzy symbol name; may be scoped (SAPupPhase::exec, ul::)"`
+	Query string `json:"query" jsonschema:"fuzzy symbol name; may be scoped (MyClass::method, ns::)"`
 	Limit int    `json:"limit,omitempty" jsonschema:"maximum number of results (default 50)"`
 }
 
@@ -53,62 +58,88 @@ type HierarchyIn struct {
 	Depth int `json:"depth,omitempty" jsonschema:"levels to expand, 1-5 (default 1)"`
 }
 
-// FileIn holds inputs for list_file_symbols.
+// FileIn holds inputs for list_file_symbols and switch_header_source.
 type FileIn struct {
 	File string `json:"file" jsonschema:"file path (workspace-relative, absolute WSL or Windows path)"`
 }
 
+// DiagnosticsIn holds inputs for get_diagnostics.
+type DiagnosticsIn struct {
+	File     string `json:"file" jsonschema:"file path (workspace-relative, absolute WSL or Windows path)"`
+	Severity string `json:"severity,omitempty" jsonschema:"minimum severity to include: error, warning, info, or hint (default: all)"`
+	Refresh  bool   `json:"refresh,omitempty" jsonschema:"force clangd to re-parse the file and its included headers from disk"`
+}
+
 const targetHelp = " Select the symbol by name (symbol, optionally narrowed by file) or by position (file + line + column, or file + line + symbol)."
 
-// Register adds all clangd tools to server.
+// Register adds all clangd tools to server, backed directly by client.
 func Register(server *mcp.Server, client *lsp.Client, ws Workspace, cdbDir string) {
-	s := NewService(client, ws, cdbDir)
+	RegisterCaller(server, NewService(client, ws, cdbDir))
+}
 
+// RegisterCaller adds all clangd tools to server, dispatching through caller.
+func RegisterCaller(server *mcp.Server, caller Caller) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "clangd_status",
 		Description: "Show the clangd version, workspace, compilation database and background index progress. Index-based tools return incomplete results until the index is complete.",
-	}, wrap(func(ctx context.Context, _ statusIn) (string, error) { return s.Status(ctx) }))
+	}, wrapCaller[statusIn](caller, "clangd_status"))
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "find_symbol",
 		Description: "Search the clangd index for C/C++ symbols (functions, classes, methods, macros, variables) by fuzzy name. Returns kind, qualified name and location.",
-	}, wrap(s.FindSymbol))
+	}, wrapCaller[FindSymbolIn](caller, "find_symbol"))
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_definition",
 		Description: "Find the declaration and definition sites of a C/C++ symbol, resolved by the compiler (overloads, macros, templates)." + targetHelp,
-	}, wrap(s.GetDefinition))
+	}, wrapCaller[Target](caller, "get_definition"))
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "get_type_definition",
+		Description: "Find the definition of the type of a C/C++ symbol (e.g. jump from a variable, parameter, field, or auto expression to its class, struct, or enum definition)." + targetHelp,
+	}, wrapCaller[Target](caller, "get_type_definition"))
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "find_references",
 		Description: "Find all references to a C/C++ symbol across the codebase, grouped by file with the source line. Unlike text search this matches only the resolved symbol, not same-named ones. For an override this includes references through the overridden base method." + targetHelp,
-	}, wrap(s.FindReferences))
+	}, wrapCaller[ReferencesIn](caller, "find_references"))
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_callers",
 		Description: "Show the functions that call a C/C++ function, as a tree up to depth levels, with the call-site lines in each caller's file. For an override this includes calls through the overridden base method (virtual dispatch)." + targetHelp,
-	}, wrap(s.GetCallers))
+	}, wrapCaller[HierarchyIn](caller, "get_callers"))
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_callees",
 		Description: "Show the functions called by a C/C++ function, as a tree up to depth levels, with the call-site lines in the calling function's file." + targetHelp,
-	}, wrap(s.GetCallees))
+	}, wrapCaller[HierarchyIn](caller, "get_callees"))
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "find_implementations",
 		Description: "Find the overrides of a virtual method or the classes derived from a class." + targetHelp,
-	}, wrap(s.FindImplementations))
+	}, wrapCaller[Target](caller, "find_implementations"))
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_type_hierarchy",
 		Description: "Show the base classes and derived classes of a C++ class as trees up to depth levels." + targetHelp,
-	}, wrap(s.GetTypeHierarchy))
+	}, wrapCaller[HierarchyIn](caller, "get_type_hierarchy"))
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "get_hover",
 		Description: "Show the type, signature, documentation comment and, for macros, the expansion of a C/C++ symbol." + targetHelp,
-	}, wrap(s.GetHover))
+	}, wrapCaller[Target](caller, "get_hover"))
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        "list_file_symbols",
 		Description: "List the symbols (classes, functions, methods, macros, ...) defined in a C/C++ file as an outline with line numbers.",
-	}, wrap(s.ListFileSymbols))
+	}, wrapCaller[FileIn](caller, "list_file_symbols"))
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "get_diagnostics",
+		Description: "Return compiler errors, warnings, and other diagnostics reported by clangd for a C/C++ file.",
+	}, wrapCaller[DiagnosticsIn](caller, "get_diagnostics"))
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "switch_header_source",
+		Description: "Find the corresponding header file for a C/C++ source file, or the source file for a header.",
+	}, wrapCaller[FileIn](caller, "switch_header_source"))
 }
 
-func wrap[In any](fn func(context.Context, In) (string, error)) func(context.Context, *mcp.CallToolRequest, In) (*mcp.CallToolResult, any, error) {
+func wrapCaller[In any](caller Caller, name string) func(context.Context, *mcp.CallToolRequest, In) (*mcp.CallToolResult, any, error) {
 	return func(ctx context.Context, _ *mcp.CallToolRequest, in In) (*mcp.CallToolResult, any, error) {
-		text, err := fn(ctx, in)
+		raw, err := json.Marshal(in)
+		if err != nil {
+			return nil, nil, err
+		}
+		text, err := caller.Call(ctx, name, raw)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -133,6 +164,12 @@ func (h *Service) Call(ctx context.Context, tool string, raw json.RawMessage) (s
 			return "", err
 		}
 		return h.GetDefinition(ctx, in)
+	case "get_type_definition":
+		var in Target
+		if err := decodeArgs(raw, &in); err != nil {
+			return "", err
+		}
+		return h.GetTypeDefinition(ctx, in)
 	case "find_references":
 		var in ReferencesIn
 		if err := decodeArgs(raw, &in); err != nil {
@@ -175,6 +212,18 @@ func (h *Service) Call(ctx context.Context, tool string, raw json.RawMessage) (s
 			return "", err
 		}
 		return h.ListFileSymbols(ctx, in)
+	case "get_diagnostics":
+		var in DiagnosticsIn
+		if err := decodeArgs(raw, &in); err != nil {
+			return "", err
+		}
+		return h.GetDiagnostics(ctx, in)
+	case "switch_header_source":
+		var in FileIn
+		if err := decodeArgs(raw, &in); err != nil {
+			return "", err
+		}
+		return h.SwitchHeaderSource(ctx, in)
 	default:
 		return "", fmt.Errorf("unknown tool %q", tool)
 	}
@@ -450,6 +499,157 @@ func (h *Service) GetHover(ctx context.Context, in Target) (string, error) {
 		}
 		return nil
 	})
+}
+
+// GetTypeDefinition returns the definition location(s) of the type of in.
+func (h *Service) GetTypeDefinition(ctx context.Context, in Target) (string, error) {
+	return h.forEachTarget(ctx, in, func(b *strings.Builder, p position, src sourceCache) error {
+		locs, err := h.client.TypeDefinition(ctx, p.path, p.pos)
+		if err != nil {
+			return err
+		}
+		sortLocations(locs)
+		if len(locs) == 0 {
+			b.WriteString("  no type definition found\n")
+		}
+		for _, loc := range dedupeLocations(locs) {
+			b.WriteString("  " + h.formatLocation(loc, src) + "\n")
+		}
+		return nil
+	})
+}
+
+// GetDiagnostics returns compiler diagnostics for in.File.
+func (h *Service) GetDiagnostics(ctx context.Context, in DiagnosticsIn) (string, error) {
+	minSev, err := parseMinSeverity(in.Severity)
+	if err != nil {
+		return "", err
+	}
+	path, err := h.ws.Resolve(in.File)
+	if err != nil {
+		return "", err
+	}
+	diags, err := h.client.Diagnostics(ctx, path, in.Refresh)
+	if err != nil {
+		return "", err
+	}
+	return formatDiagnostics(h.ws.Display(path), path, diags, minSev), nil
+}
+
+// SwitchHeaderSource returns the corresponding header or source file for in.File.
+func (h *Service) SwitchHeaderSource(ctx context.Context, in FileIn) (string, error) {
+	path, err := h.ws.Resolve(in.File)
+	if err != nil {
+		return "", err
+	}
+	other, err := h.client.SwitchSourceHeader(ctx, path)
+	if err != nil {
+		return "", err
+	}
+	if other == "" {
+		return fmt.Sprintf("no corresponding header/source file found for %s", h.ws.Display(path)), nil
+	}
+	return h.ws.Display(other), nil
+}
+
+func parseMinSeverity(s string) (lsp.DiagnosticSeverity, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "all", "hint":
+		return lsp.SeverityHint, nil
+	case "info", "information":
+		return lsp.SeverityInformation, nil
+	case "warning", "warn":
+		return lsp.SeverityWarning, nil
+	case "error", "err":
+		return lsp.SeverityError, nil
+	default:
+		return 0, fmt.Errorf("invalid severity %q (expected error, warning, info, or hint)", s)
+	}
+}
+
+func formatDiagnostics(displayPath, absPath string, diags []lsp.Diagnostic, minSev lsp.DiagnosticSeverity) string {
+	var filtered []lsp.Diagnostic
+	for _, d := range diags {
+		if d.Severity == 0 || d.Severity <= minSev {
+			filtered = append(filtered, d)
+		}
+	}
+	sort.SliceStable(filtered, func(i, j int) bool {
+		if filtered[i].Range.Start.Line != filtered[j].Range.Start.Line {
+			return filtered[i].Range.Start.Line < filtered[j].Range.Start.Line
+		}
+		if filtered[i].Range.Start.Character != filtered[j].Range.Start.Character {
+			return filtered[i].Range.Start.Character < filtered[j].Range.Start.Character
+		}
+		return filtered[i].Severity < filtered[j].Severity
+	})
+
+	hidden := len(diags) - len(filtered)
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s: %s\n", displayPath, diagSummary(filtered, hidden))
+	if len(filtered) == 0 {
+		return b.String()
+	}
+
+	src := sourceCache{}
+	for _, d := range filtered {
+		line := d.Range.Start.Line
+		col := d.Range.Start.Character
+		code := d.CodeString()
+		if code != "" {
+			fmt.Fprintf(&b, "  %d:%d %s [%s]: %s\n", line+1, col+1, d.Severity, code, d.Message)
+		} else {
+			fmt.Fprintf(&b, "  %d:%d %s: %s\n", line+1, col+1, d.Severity, d.Message)
+		}
+		if snippet := src.snippet(absPath, line); snippet != "" {
+			fmt.Fprintf(&b, "    %d: %s\n", line+1, snippet)
+		}
+	}
+	return b.String()
+}
+
+func diagSummary(shown []lsp.Diagnostic, hidden int) string {
+	if len(shown) == 0 {
+		if hidden > 0 {
+			return fmt.Sprintf("no diagnostics at this severity (%d lower-severity hidden)", hidden)
+		}
+		return "no diagnostics"
+	}
+	var errs, warns, infos, hints, other int
+	for _, d := range shown {
+		switch d.Severity {
+		case lsp.SeverityError:
+			errs++
+		case lsp.SeverityWarning:
+			warns++
+		case lsp.SeverityInformation:
+			infos++
+		case lsp.SeverityHint:
+			hints++
+		default:
+			other++
+		}
+	}
+	var parts []string
+	if errs > 0 {
+		parts = append(parts, fmt.Sprintf("%d error(s)", errs))
+	}
+	if warns > 0 {
+		parts = append(parts, fmt.Sprintf("%d warning(s)", warns))
+	}
+	if infos > 0 {
+		parts = append(parts, fmt.Sprintf("%d info", infos))
+	}
+	if hints > 0 {
+		parts = append(parts, fmt.Sprintf("%d hint(s)", hints))
+	}
+	if other > 0 {
+		parts = append(parts, fmt.Sprintf("%d diagnostic(s)", other))
+	}
+	if hidden > 0 {
+		parts = append(parts, fmt.Sprintf("%d lower-severity hidden", hidden))
+	}
+	return strings.Join(parts, ", ")
 }
 
 // ListFileSymbols returns the symbol outline of in.File.

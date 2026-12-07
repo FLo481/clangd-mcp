@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -42,6 +43,14 @@ type openDoc struct {
 	lastUsed time.Time
 }
 
+type diagState struct {
+	version     int
+	hasVersion  bool
+	diagnostics []Diagnostic
+	seq         uint64
+	ch          chan struct{}
+}
+
 // Client is a goroutine-safe clangd client.
 type Client struct {
 	cmd  *exec.Cmd
@@ -52,8 +61,12 @@ type Client struct {
 
 	docsMu           sync.Mutex
 	docs             map[string]*openDoc
+	nextVersion      map[string]int
 	headerConfigured map[string]bool
 	preambleDir      string
+
+	diagMu sync.Mutex
+	diags  map[string]*diagState
 
 	indexMu sync.Mutex
 	index   IndexStatus
@@ -80,7 +93,9 @@ func Start(ctx context.Context, opts Options) (*Client, error) {
 		cmd:              cmd,
 		cdb:              opts.CDB,
 		docs:             make(map[string]*openDoc),
+		nextVersion:      make(map[string]int),
 		headerConfigured: make(map[string]bool),
+		diags:            make(map[string]*diagState),
 	}
 	c.conn = newConn(stdout, stdin, c.handleNotification)
 	go c.conn.run()
@@ -103,13 +118,15 @@ func (c *Client) initialize(ctx context.Context, rootDir string) error {
 		"capabilities": map[string]any{
 			"window": map[string]any{"workDoneProgress": true},
 			"textDocument": map[string]any{
-				"definition":     map[string]any{"linkSupport": false},
-				"implementation": map[string]any{"linkSupport": false},
-				"references":     map[string]any{},
-				"hover":          map[string]any{"contentFormat": []string{"plaintext"}},
-				"documentSymbol": map[string]any{"hierarchicalDocumentSymbolSupport": true},
-				"callHierarchy":  map[string]any{},
-				"typeHierarchy":  map[string]any{},
+				"definition":         map[string]any{"linkSupport": false},
+				"typeDefinition":     map[string]any{"linkSupport": false},
+				"implementation":     map[string]any{"linkSupport": false},
+				"references":         map[string]any{},
+				"hover":              map[string]any{"contentFormat": []string{"plaintext"}},
+				"documentSymbol":     map[string]any{"hierarchicalDocumentSymbolSupport": true},
+				"callHierarchy":      map[string]any{},
+				"typeHierarchy":      map[string]any{},
+				"publishDiagnostics": map[string]any{"versionSupport": true},
 			},
 			"workspace": map[string]any{"symbol": map[string]any{}},
 		},
@@ -183,9 +200,15 @@ func (c *Client) Done() <-chan struct{} {
 }
 
 func (c *Client) handleNotification(method string, params json.RawMessage) {
-	if method != "$/progress" {
-		return
+	switch method {
+	case "$/progress":
+		c.handleProgress(params)
+	case "textDocument/publishDiagnostics":
+		c.handleDiagnostics(params)
 	}
+}
+
+func (c *Client) handleProgress(params json.RawMessage) {
 	var p struct {
 		Token json.RawMessage `json:"token"`
 		Value struct {
@@ -217,53 +240,186 @@ func (c *Client) handleNotification(method string, params json.RawMessage) {
 	}
 }
 
+func (c *Client) handleDiagnostics(params json.RawMessage) {
+	var p PublishDiagnosticsParams
+	if err := json.Unmarshal(params, &p); err != nil || p.URI == "" {
+		return
+	}
+	diags := make([]Diagnostic, len(p.Diagnostics))
+	copy(diags, p.Diagnostics)
+
+	c.diagMu.Lock()
+	st := c.diagStateLocked(p.URI)
+	st.diagnostics = diags
+	if p.Version != nil {
+		st.version = *p.Version
+		st.hasVersion = true
+	} else {
+		st.version = 0
+		st.hasVersion = false
+	}
+	st.seq++
+	close(st.ch)
+	st.ch = make(chan struct{})
+	c.diagMu.Unlock()
+}
+
+func (c *Client) diagStateLocked(uri string) *diagState {
+	st, ok := c.diags[uri]
+	if !ok {
+		st = &diagState{ch: make(chan struct{})}
+		c.diags[uri] = st
+	}
+	return st
+}
+
+func (c *Client) diagSeq(uri string) uint64 {
+	c.diagMu.Lock()
+	defer c.diagMu.Unlock()
+	if st, ok := c.diags[uri]; ok {
+		return st.seq
+	}
+	return 0
+}
+
 // Open makes sure clangd has the current content of path, which it requires
 // before answering AST-based requests for that document.
 func (c *Client) Open(path string) (string, error) {
+	uri, _, _, _, _, err := c.openVersioned(path, false, false)
+	return uri, err
+}
+
+func (c *Client) openVersioned(path string, forceRefresh, refreshOnDepChange bool) (uri string, version int, changed, reopened bool, prevSeq uint64, err error) {
 	info, err := os.Stat(path)
 	if err != nil {
-		return "", err
+		return "", 0, false, false, 0, err
 	}
-	uri := PathToURI(path)
+	uri = PathToURI(path)
 
 	c.docsMu.Lock()
 	defer c.docsMu.Unlock()
 
+	cdbReloaded := c.reloadCDBLocked()
+	otherChanged := c.syncOpenDocsLocked(path)
+
 	doc, ok := c.docs[path]
+	if ok && (forceRefresh || (refreshOnDepChange && (cdbReloaded || otherChanged))) {
+		prevSeq = c.diagSeq(uri)
+		delete(c.docs, path)
+		_ = c.conn.notify("textDocument/didClose", map[string]any{
+			"textDocument": map[string]string{"uri": uri},
+		})
+		ok = false
+		reopened = true
+	}
+
 	if ok && doc.modTime.Equal(info.ModTime()) && doc.size == info.Size() {
 		doc.lastUsed = time.Now()
-		return uri, nil
+		return uri, doc.version, false, false, c.diagSeq(uri), nil
 	}
 
 	content, err := os.ReadFile(path)
 	if err != nil {
-		return "", err
+		return "", 0, false, false, 0, err
+	}
+
+	if !reopened {
+		prevSeq = c.diagSeq(uri)
 	}
 
 	if ok {
-		doc.version++
+		c.nextVersion[path]++
+		doc.version = c.nextVersion[path]
 		doc.modTime = info.ModTime()
 		doc.size = info.Size()
 		doc.lastUsed = time.Now()
-		return uri, c.conn.notify("textDocument/didChange", map[string]any{
+		if err := c.conn.notify("textDocument/didChange", map[string]any{
 			"textDocument":   map[string]any{"uri": uri, "version": doc.version},
 			"contentChanges": []map[string]string{{"text": string(content)}},
+		}); err != nil {
+			return "", 0, false, false, 0, err
+		}
+		_ = c.conn.notify("workspace/didChangeWatchedFiles", map[string]any{
+			"changes": []map[string]any{{"uri": uri, "type": 2}},
 		})
+		return uri, doc.version, true, false, prevSeq, nil
 	}
 
 	if len(c.docs) >= maxOpenDocs {
 		c.closeLeastRecentlyUsed()
 	}
 	c.configureHeaderLocked(path)
-	c.docs[path] = &openDoc{version: 1, modTime: info.ModTime(), size: info.Size(), lastUsed: time.Now()}
-	return uri, c.conn.notify("textDocument/didOpen", map[string]any{
+	c.nextVersion[path]++
+	ver := c.nextVersion[path]
+	c.docs[path] = &openDoc{version: ver, modTime: info.ModTime(), size: info.Size(), lastUsed: time.Now()}
+	err = c.conn.notify("textDocument/didOpen", map[string]any{
 		"textDocument": map[string]any{
 			"uri":        uri,
 			"languageId": languageID(path),
-			"version":    1,
+			"version":    ver,
 			"text":       string(content),
 		},
 	})
+	return uri, ver, true, reopened, prevSeq, err
+}
+
+func (c *Client) reloadCDBLocked() bool {
+	if c.cdb == nil || !c.cdb.ChangedOnDisk() {
+		return false
+	}
+	newDB, err := LoadCompileDB(c.cdb.Path())
+	if err != nil {
+		return false
+	}
+	c.cdb = newDB
+	c.headerConfigured = make(map[string]bool)
+	_ = c.conn.notify("workspace/didChangeWatchedFiles", map[string]any{
+		"changes": []map[string]any{
+			{"uri": PathToURI(c.cdb.Path()), "type": 2},
+		},
+	})
+	return true
+}
+
+func (c *Client) syncOpenDocsLocked(excludePath string) bool {
+	var changes []map[string]any
+	for p, d := range c.docs {
+		if p == excludePath {
+			continue
+		}
+		info, err := os.Stat(p)
+		if errors.Is(err, os.ErrNotExist) {
+			u := PathToURI(p)
+			delete(c.docs, p)
+			_ = c.conn.notify("textDocument/didClose", map[string]any{
+				"textDocument": map[string]string{"uri": u},
+			})
+			changes = append(changes, map[string]any{"uri": u, "type": 3})
+			continue
+		}
+		if err != nil || (d.modTime.Equal(info.ModTime()) && d.size == info.Size()) {
+			continue
+		}
+		content, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		u := PathToURI(p)
+		c.nextVersion[p]++
+		d.version = c.nextVersion[p]
+		d.modTime = info.ModTime()
+		d.size = info.Size()
+		_ = c.conn.notify("textDocument/didChange", map[string]any{
+			"textDocument":   map[string]any{"uri": u, "version": d.version},
+			"contentChanges": []map[string]string{{"text": string(content)}},
+		})
+		changes = append(changes, map[string]any{"uri": u, "type": 2})
+	}
+	if len(changes) == 0 {
+		return false
+	}
+	_ = c.conn.notify("workspace/didChangeWatchedFiles", map[string]any{"changes": changes})
+	return true
 }
 
 // configureHeaderLocked registers an in-memory compile command override for
@@ -379,6 +535,73 @@ func (c *Client) locations(ctx context.Context, method, path string, pos Positio
 // clangd appends the overrides.
 func (c *Client) Definition(ctx context.Context, path string, pos Position) ([]Location, error) {
 	return c.locations(ctx, "textDocument/definition", path, pos)
+}
+
+// TypeDefinition returns the definition of the type of the symbol at pos.
+func (c *Client) TypeDefinition(ctx context.Context, path string, pos Position) ([]Location, error) {
+	return c.locations(ctx, "textDocument/typeDefinition", path, pos)
+}
+
+// SwitchSourceHeader returns the counterpart header or source file path for
+// path using clangd's textDocument/switchSourceHeader extension, or "" if none.
+func (c *Client) SwitchSourceHeader(ctx context.Context, path string) (string, error) {
+	uri, err := c.Open(path)
+	if err != nil {
+		return "", err
+	}
+	var resultURI string
+	if err := c.conn.call(ctx, "textDocument/switchSourceHeader", TextDocumentIdentifier{URI: uri}, &resultURI); err != nil {
+		return "", err
+	}
+	if resultURI == "" {
+		return "", nil
+	}
+	return URIToPath(resultURI), nil
+}
+
+// Diagnostics returns clangd's compiler diagnostics for path, waiting for a fresh
+// publishDiagnostics notification if the file was just opened, changed, or
+// refreshed.
+func (c *Client) Diagnostics(ctx context.Context, path string, refresh bool) ([]Diagnostic, error) {
+	uri, version, changed, reopened, prevSeq, err := c.openVersioned(path, refresh, true)
+	if err != nil {
+		return nil, err
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+	}
+
+	for {
+		c.diagMu.Lock()
+		st := c.diagStateLocked(uri)
+		ready := false
+		switch {
+		case !changed:
+			ready = st.seq > 0 && (!st.hasVersion || st.version >= version)
+		case reopened:
+			ready = st.seq > prevSeq && ((st.hasVersion && st.version >= version) || (!st.hasVersion && st.seq >= prevSeq+2))
+		default:
+			ready = st.seq > prevSeq && (!st.hasVersion || st.version >= version)
+		}
+		if ready {
+			out := make([]Diagnostic, len(st.diagnostics))
+			copy(out, st.diagnostics)
+			c.diagMu.Unlock()
+			return out, nil
+		}
+		ch := st.ch
+		c.diagMu.Unlock()
+
+		select {
+		case <-ch:
+		case <-c.conn.done:
+			return nil, c.conn.closedError()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
 }
 
 // Implementation returns overrides of a virtual method or subclasses of a class.

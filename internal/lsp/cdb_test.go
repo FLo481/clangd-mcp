@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestHeaderOverrideDirectAndUmbrella(t *testing.T) {
@@ -79,5 +80,45 @@ func TestHeaderOverrideDirectAndUmbrella(t *testing.T) {
 	}
 	if strings.Contains(ov2.Preamble, "SAPupphstatus.h") {
 		t.Fatalf("umbrella preamble must not include target header:\n%s", ov2.Preamble)
+	}
+}
+
+func TestCompileDBChangedOnDisk(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "main.cpp")
+	if err := os.WriteFile(src, []byte("int main() { return 0; }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cdbPath := filepath.Join(dir, "compile_commands.json")
+	writeCDB := func(extra string) {
+		entries := []CompileEntry{{Directory: dir, File: src, Arguments: []string{"clang++", "-c", src, extra}}}
+		data, err := json.Marshal(entries)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cdbPath, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeCDB("-DFIRST")
+	db, err := LoadCompileDB(cdbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if db.Path() != cdbPath {
+		t.Fatalf("Path() = %q, want %q", db.Path(), cdbPath)
+	}
+	if db.ChangedOnDisk() {
+		t.Fatal("ChangedOnDisk() = true immediately after load")
+	}
+
+	writeCDB("-DSECOND_LONGER")
+	future := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(cdbPath, future, future); err != nil {
+		t.Fatal(err)
+	}
+	if !db.ChangedOnDisk() {
+		t.Fatal("ChangedOnDisk() = false after modifying compile_commands.json")
 	}
 }

@@ -17,7 +17,7 @@ const maxTargets = 5
 
 // Target selects a symbol either by name or by position.
 type Target struct {
-	Symbol string `json:"symbol,omitempty" jsonschema:"symbol name, plain (ul_reallocR) or qualified (SAPupPhase::doExec)"`
+	Symbol string `json:"symbol,omitempty" jsonschema:"symbol name, plain (myFunc) or qualified (MyClass::doWork)"`
 	File   string `json:"file,omitempty" jsonschema:"file path (workspace-relative, absolute WSL or Windows path); narrows a symbol lookup to this file or, together with line, selects a position"`
 	Line   int    `json:"line,omitempty" jsonschema:"1-based line in file; needs column or symbol to locate the symbol on that line"`
 	Column int    `json:"column,omitempty" jsonschema:"1-based column of the symbol on line"`
@@ -156,15 +156,111 @@ func unqualified(symbol string) string {
 }
 
 // findIdentifier returns the UTF-16 column of the first whole-word occurrence
-// of name in line, or -1.
+// of name in active C/C++ code on line (ignoring comments and string/character
+// literals), or -1.
 func findIdentifier(line, name string) int {
 	if name == "" {
 		return -1
 	}
+	mask := codeMask(line)
 	re := regexp.MustCompile(`(^|[^A-Za-z0-9_])(` + regexp.QuoteMeta(name) + `)($|[^A-Za-z0-9_])`)
-	m := re.FindStringSubmatchIndex(line)
-	if m == nil {
-		return -1
+	offset := 0
+	for offset <= len(line) {
+		m := re.FindStringSubmatchIndex(line[offset:])
+		if m == nil {
+			return -1
+		}
+		start := offset + m[4]
+		end := offset + m[5]
+		if isCodeRange(mask, start, end) {
+			return len(utf16.Encode([]rune(line[:start])))
+		}
+		offset = end
 	}
-	return len(utf16.Encode([]rune(line[:m[4]])))
+	return -1
+}
+
+// codeMask marks byte offsets in line that lie outside C/C++ comments and
+// string/character literals.
+func codeMask(line string) []bool {
+	mask := make([]bool, len(line))
+	inBlock := false
+	var quote byte
+	for i := 0; i < len(line); {
+		if inBlock {
+			if i+1 < len(line) && line[i] == '*' && line[i+1] == '/' {
+				inBlock = false
+				i += 2
+				continue
+			}
+			i++
+			continue
+		}
+		if quote != 0 {
+			if line[i] == '\\' && i+1 < len(line) {
+				i += 2
+				continue
+			}
+			if line[i] == quote {
+				quote = 0
+			}
+			i++
+			continue
+		}
+		if line[i] == '"' {
+			quote = '"'
+			i++
+			continue
+		}
+		if line[i] == '\'' && !isDigitSeparator(line, i) {
+			quote = '\''
+			i++
+			continue
+		}
+		if i+1 < len(line) && line[i] == '/' && line[i+1] == '/' {
+			break
+		}
+		if i+1 < len(line) && line[i] == '/' && line[i+1] == '*' {
+			inBlock = true
+			i += 2
+			continue
+		}
+		mask[i] = true
+		i++
+	}
+	return mask
+}
+
+func isCodeRange(mask []bool, start, end int) bool {
+	if start >= end || end > len(mask) {
+		return false
+	}
+	for i := start; i < end; i++ {
+		if !mask[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func isDigitSeparator(line string, i int) bool {
+	if i == 0 || i+1 >= len(line) {
+		return false
+	}
+	prev, next := line[i-1], line[i+1]
+	if !isHexDigit(prev) || !isHexDigit(next) {
+		return false
+	}
+	if prev == '8' && i >= 2 && line[i-2] == 'u' && (i == 2 || !isIdentChar(line[i-3])) {
+		return false
+	}
+	return true
+}
+
+func isHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+func isIdentChar(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
 }

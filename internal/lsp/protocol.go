@@ -107,6 +107,57 @@ type hover struct {
 	Contents markupContent `json:"contents"`
 }
 
+// DiagnosticSeverity matches LSP DiagnosticSeverity (1=error .. 4=hint).
+type DiagnosticSeverity int
+
+const (
+	SeverityError       DiagnosticSeverity = 1
+	SeverityWarning     DiagnosticSeverity = 2
+	SeverityInformation DiagnosticSeverity = 3
+	SeverityHint        DiagnosticSeverity = 4
+)
+
+func (s DiagnosticSeverity) String() string {
+	switch s {
+	case SeverityError:
+		return "error"
+	case SeverityWarning:
+		return "warning"
+	case SeverityInformation:
+		return "info"
+	case SeverityHint:
+		return "hint"
+	default:
+		return "diagnostic"
+	}
+}
+
+type Diagnostic struct {
+	Range    Range              `json:"range"`
+	Severity DiagnosticSeverity `json:"severity,omitempty"`
+	Code     json.RawMessage    `json:"code,omitempty"`
+	Source   string             `json:"source,omitempty"`
+	Message  string             `json:"message"`
+}
+
+// CodeString returns the diagnostic code formatted as plain text, or "".
+func (d Diagnostic) CodeString() string {
+	if len(d.Code) == 0 || string(d.Code) == "null" {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(d.Code, &s); err == nil {
+		return s
+	}
+	return strings.TrimSpace(string(d.Code))
+}
+
+type PublishDiagnosticsParams struct {
+	URI         string       `json:"uri"`
+	Version     *int         `json:"version,omitempty"`
+	Diagnostics []Diagnostic `json:"diagnostics"`
+}
+
 type SymbolKind int
 
 var symbolKindNames = map[SymbolKind]string{

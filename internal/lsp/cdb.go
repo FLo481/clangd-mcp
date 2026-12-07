@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // CompileEntry is a single translation unit from compile_commands.json.
@@ -20,6 +21,9 @@ type CompileEntry struct {
 // CompileDB holds the parsed compile_commands.json entries used to seed clangd
 // and synthesize include preambles for non-self-contained headers.
 type CompileDB struct {
+	path    string
+	modTime time.Time
+	size    int64
 	entries []CompileEntry
 	byFile  map[string]*CompileEntry
 	byDir   map[string][]*CompileEntry
@@ -27,6 +31,10 @@ type CompileDB struct {
 
 // LoadCompileDB reads and indexes compile_commands.json at cdbPath.
 func LoadCompileDB(cdbPath string) (*CompileDB, error) {
+	info, err := os.Stat(cdbPath)
+	if err != nil {
+		return nil, err
+	}
 	data, err := os.ReadFile(cdbPath)
 	if err != nil {
 		return nil, err
@@ -40,6 +48,9 @@ func LoadCompileDB(cdbPath string) (*CompileDB, error) {
 	}
 
 	db := &CompileDB{
+		path:    cdbPath,
+		modTime: info.ModTime(),
+		size:    info.Size(),
 		entries: make([]CompileEntry, len(raw)),
 		byFile:  make(map[string]*CompileEntry, len(raw)),
 		byDir:   make(map[string][]*CompileEntry),
@@ -61,6 +72,27 @@ func LoadCompileDB(cdbPath string) (*CompileDB, error) {
 		}
 	}
 	return db, nil
+}
+
+// Path returns the compile_commands.json path this database was loaded from.
+func (db *CompileDB) Path() string {
+	if db == nil {
+		return ""
+	}
+	return db.path
+}
+
+// ChangedOnDisk reports whether compile_commands.json has been modified since
+// this database was loaded.
+func (db *CompileDB) ChangedOnDisk() bool {
+	if db == nil || db.path == "" {
+		return false
+	}
+	info, err := os.Stat(db.path)
+	if err != nil {
+		return false
+	}
+	return !db.modTime.Equal(info.ModTime()) || db.size != info.Size()
 }
 
 // Seed returns the path of the first compiled file in the database.
